@@ -1,26 +1,63 @@
-\# 🛡️ Privacy Shield Pixellator
+# 🛡️ Privacy Shield
 
+A Streamlit + OpenCV image redaction tool. Auto-detects faces and lets you
+draw extra regions directly on the image to redact.
 
+## ✨ What's new
 
-An enterprise-grade computer vision platform built in Python using Streamlit and OpenCV. It features automated facial detection and blur masking alongside an interactive dual-D-pad manual targeting override for custom data anonymization.
+- **Draw-on-image canvas** replaces the old D-pad — click/drag to place
+  rectangles, move/resize with handles, undo/clear from the toolbar.
+- **Pluggable detectors**: MediaPipe (recommended, catches profile faces)
+  and Haar cascade (fast frontal-only fallback).
+- **Multiple redaction styles**: Pixelate (irreversible), Gaussian Blur,
+  Solid Fill.
+- **Modular pipeline**: add a new detector or redactor by dropping a file
+  into `core/detectors/` or `core/redactors/`.
+- **EXIF stripping** on PNG export + optional **audit JSON** sidecar.
 
+## 📁 Layout
 
+```
+app.py                       # thin Streamlit shell
+core/
+├── pipeline.py              # detectors ➜ redactor composition
+├── types.py                 # Region dataclass
+├── detectors/
+│   ├── base.py              # Detector ABC
+│   ├── haar_face.py
+│   └── mediapipe_face.py
+└── redactors/
+    ├── base.py              # Redactor ABC
+    ├── blur.py
+    ├── pixelate.py
+    └── solid.py
+```
 
-\## 🚀 Features
+## 🛠️ Install & run
 
-\- \*\*Automated AI Cascade:\*\* Instantly tracks and masks frontal facial structures.
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
+```
 
-\- \*\*Dual-Speed D-Pad:\*\* Macro-jumps and micro-nudges for pinpoint accuracy.
+> If `mediapipe` fails to install on your platform, the app still works —
+> the MediaPipe detector is auto-hidden and the Haar detector becomes the
+> default.
 
-\- \*\*Custom Dimension Scaling:\*\* Separate width and height sliders to redact long text or narrow barcodes.
+## ➕ Adding a new detector
 
-\- \*\*Stateless Memory Bank:\*\* Locks multiple custom target blurs simultaneously in session state.
+1. Create `core/detectors/my_detector.py`:
+   ```python
+   from core.detectors.base import Detector
+   from core.types import Region
 
+   class MyDetector(Detector):
+       name = "My Detector"
+       def detect(self, img):
+           return [Region(x, y, w, h, "my-label", confidence)]
+   ```
+2. Register it in `app.py`'s detector multiselect.
 
-
-\## 🛠️ Installation \& Run
-
-1\. Install dependencies: `pip install -r requirements.txt`
-
-2\. Run the application: `python -m streamlit run app.py`
-
+Redactors follow the same pattern in `core/redactors/`.

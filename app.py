@@ -1,205 +1,220 @@
-import streamlit as st
+import base64
+import io
+import json
+
 import cv2
 import numpy as np
+import streamlit as st
 from PIL import Image
 
-# 1. Professional Widescreen Setup
+# Compat shim: streamlit-drawable-canvas 0.9.x calls
+# `streamlit.elements.image.image_to_url`, a private API removed in
+# Streamlit >=1.30. Re-install a drop-in equivalent that returns a data URL.
+import streamlit.elements.image as _st_image  # noqa: E402
+
+if not hasattr(_st_image, "image_to_url"):
+    def _image_to_url(image, width=None, clamp=False, channels="RGB",
+                      output_format="auto", image_id=None, *args, **kwargs):
+        if isinstance(image, np.ndarray):
+            image = Image.fromarray(image)
+        if not isinstance(image, Image.Image):
+            return ""
+        fmt = "PNG" if output_format in ("auto", "PNG", "png") else output_format.upper()
+        buf = io.BytesIO()
+        image.save(buf, format=fmt)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/{fmt.lower()};base64,{b64}"
+
+    _st_image.image_to_url = _image_to_url
+
+from streamlit_drawable_canvas import st_canvas  # noqa: E402
+
+from core.detectors.haar_face import HaarFaceDetector
+from core.detectors.mediapipe_face import MediaPipeFaceDetector
+from core.pipeline import process
+from core.redactors.blur import GaussianBlurRedactor
+from core.redactors.pixelate import PixelateRedactor
+from core.redactors.solid import SolidFillRedactor
+from core.types import Region
+
+# --------------------------------------------------------------------------
+# Page chrome
+# --------------------------------------------------------------------------
 st.set_page_config(
-    page_title="Privacy Shield | Automated Image Redaction Platform", 
+    page_title="Privacy Shield",
     page_icon="🛡️",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
+)
+st.markdown(
+    """
+    <style>
+      #MainMenu, footer, header {visibility: hidden;}
+      .block-container {padding-top: 2rem;}
+      h1.psh {font-size: 34px; font-weight: 800; color: #1E3A8A; margin-bottom: 0;}
+      p.psh-sub {color: #4B5563; margin-top: -4px;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+st.markdown("<h1 class='psh'>🛡️ Privacy Shield</h1>", unsafe_allow_html=True)
+st.markdown(
+    "<p class='psh-sub'>Drop an image — auto-detect faces, draw extra regions, export safely.</p>",
+    unsafe_allow_html=True,
 )
 
-# 2. Minimal & Safe CSS
-st.markdown("""
-    <style>
-    #MainMenu {visibility: hidden;}
-    footer {visibility: hidden;}
-    header {visibility: hidden;}
-    
-    .main-title { 
-        font-size: 40px !important; 
-        font-weight: 800 !important; 
-        color: #1E3A8A !important; 
+REDACTORS = {
+    "Pixelate (irreversible)": PixelateRedactor(),
+    "Gaussian Blur": GaussianBlurRedactor(),
+    "Solid Fill": SolidFillRedactor(),
+}
+
+# --------------------------------------------------------------------------
+# Sidebar — three collapsible sections, that's it
+# --------------------------------------------------------------------------
+with st.sidebar:
+    st.markdown("### Controls")
+
+    with st.expander("🎨 Redaction style", expanded=True):
+        style = st.selectbox("Method", list(REDACTORS.keys()), index=0)
+        strength = st.slider("Strength", 11, 199, 75, step=2)
+
+    with st.expander("🔍 Auto-detect", expanded=True):
+        options = [
+            "MediaPipe Face (recommended)",
+            "Haar Face (fast, frontal only)",
+        ]
+        chosen = st.multiselect("Detectors", options, default=[options[0]])
+        confidence = st.slider("Min confidence", 0.1, 0.9, 0.5, 0.05)
+
+    with st.expander("📦 Export"):
+        include_audit = st.checkbox("Include audit JSON", value=False)
+        st.caption("PNG export strips EXIF by default.")
+
+# --------------------------------------------------------------------------
+# Upload
+# --------------------------------------------------------------------------
+uploaded = st.file_uploader(
+    "Drop an image", type=["jpg", "jpeg", "png"], label_visibility="collapsed"
+)
+if not uploaded:
+    st.info("Drop a JPG or PNG above to begin.")
+    st.stop()
+
+raw = np.frombuffer(uploaded.getvalue(), dtype=np.uint8)
+original = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+if original is None:
+    st.error("Couldn't decode that file. Try another image.")
+    st.stop()
+img_h, img_w = original.shape[:2]
+
+# --------------------------------------------------------------------------
+# Build detector list from the multiselect
+# --------------------------------------------------------------------------
+detectors = []
+for c in chosen:
+    if c.startswith("MediaPipe"):
+        detectors.append(MediaPipeFaceDetector(min_confidence=confidence))
+    elif c.startswith("Haar"):
+        detectors.append(HaarFaceDetector())
+
+# --------------------------------------------------------------------------
+# Canvas — manual regions by drawing
+# --------------------------------------------------------------------------
+st.markdown("#### ✋ Draw to add custom regions")
+st.caption(
+    "Click and drag to draw a rectangle. Toolbar at the bottom of the canvas: "
+    "select tool to move/resize, trash to delete, undo arrow to step back."
+)
+
+MAX_W = 900
+scale = min(1.0, MAX_W / img_w)
+cw, ch = int(img_w * scale), int(img_h * scale)
+bg_pil = Image.fromarray(cv2.cvtColor(original, cv2.COLOR_BGR2RGB)).resize((cw, ch))
+
+canvas = st_canvas(
+    fill_color="rgba(255, 50, 50, 0.25)",
+    stroke_width=2,
+    stroke_color="#FF3333",
+    background_image=bg_pil,
+    update_streamlit=True,
+    height=ch,
+    width=cw,
+    drawing_mode="rect",
+    display_toolbar=True,
+    key="canvas",
+)
+
+manual_regions: list[Region] = []
+if canvas.json_data and canvas.json_data.get("objects"):
+    for obj in canvas.json_data["objects"]:
+        if obj.get("type") != "rect":
+            continue
+        sx = obj.get("scaleX", 1) or 1
+        sy = obj.get("scaleY", 1) or 1
+        x = int(obj["left"] / scale)
+        y = int(obj["top"] / scale)
+        w = int(obj["width"] * sx / scale)
+        h = int(obj["height"] * sy / scale)
+        manual_regions.append(Region(x, y, w, h, "manual", 1.0))
+
+# --------------------------------------------------------------------------
+# Pipeline
+# --------------------------------------------------------------------------
+redactor = REDACTORS[style]
+result, regions = process(original, detectors, redactor, strength, manual_regions)
+
+n_auto = sum(1 for r in regions if r.label == "face")
+n_manual = sum(1 for r in regions if r.label == "manual")
+st.success(
+    f"Redacted **{len(regions)}** region(s) — {n_auto} auto-detected, {n_manual} manual."
+)
+
+# --------------------------------------------------------------------------
+# Before / after
+# --------------------------------------------------------------------------
+left, right = st.columns(2)
+with left:
+    st.markdown("**Original**")
+    st.image(cv2.cvtColor(original, cv2.COLOR_BGR2RGB), width="stretch")
+with right:
+    st.markdown("**Redacted**")
+    st.image(cv2.cvtColor(result, cv2.COLOR_BGR2RGB), width="stretch")
+
+# --------------------------------------------------------------------------
+# Export
+# --------------------------------------------------------------------------
+out_pil = Image.fromarray(cv2.cvtColor(result, cv2.COLOR_BGR2RGB))
+buf = io.BytesIO()
+out_pil.save(buf, format="PNG")  # PNG via PIL drops EXIF
+
+dl_cols = st.columns([1, 1, 2])
+with dl_cols[0]:
+    st.download_button(
+        "📥 Download PNG",
+        data=buf.getvalue(),
+        file_name="redacted.png",
+        mime="image/png",
+    )
+
+if include_audit:
+    audit = {
+        "source": uploaded.name,
+        "image_size": {"w": img_w, "h": img_h},
+        "style": style,
+        "strength": strength,
+        "regions": [
+            {
+                "x": r.x, "y": r.y, "w": r.w, "h": r.h,
+                "label": r.label, "confidence": round(r.confidence, 3),
+            }
+            for r in regions
+        ],
     }
-    
-    .stButton>button { 
-        width: 100%; 
-        font-weight: bold; 
-    }
-    </style>
-""", unsafe_allow_html=True)
-
-# 3. Main Dashboard Header
-st.markdown("<h1 class='main-title'>🛡️ Privacy Shield Pixellator</h1>", unsafe_allow_html=True)
-st.markdown("<p style='font-size: 16px; color: #4B5563; margin-top: -15px;'>Enterprise-grade computer vision platform for automated face blur and interactive, pinpoint-selected data anonymization.</p>", unsafe_allow_html=True)
-st.markdown("---")
-
-# 4. State Memory Initialization
-if "pos_x" not in st.session_state:
-    st.session_state.pos_x = 50
-if "pos_y" not in st.session_state:
-    st.session_state.pos_y = 50
-if "saved_targets" not in st.session_state:
-    st.session_state.saved_targets = []
-
-# ==============================================================================
-# 🕹️ SIDEBAR CONTROLS
-# ==============================================================================
-st.sidebar.markdown("### 🕹️ Redaction Control Desk")
-st.sidebar.markdown("---")
-
-st.sidebar.markdown("#### 🎛️ Redaction Strength")
-blur_intensity = st.sidebar.slider("Global Blur Thickness", min_value=11, max_value=199, value=99, step=2)
-st.sidebar.markdown("---")
-
-# ==============================================================================
-# 📂 MAIN PAGE UPLOADER
-# ==============================================================================
-uploaded_file = st.file_uploader("Drop an image anywhere below to launch the privacy workstation terminal", type=["jpg", "jpeg", "png"])
-
-if uploaded_file is not None:
-    file_bytes = np.asarray(bytearray(uploaded_file.getvalue()), dtype=np.uint8)
-    original_img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-    
-    if original_img is not None:
-        processed_img = original_img.copy()
-        img_h, img_w, _ = processed_img.shape
-        
-        # Automated Face Tracker
-        face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-        gray_img = cv2.cvtColor(original_img, cv2.COLOR_BGR2GRAY)
-        faces = face_cascade.detectMultiScale(gray_img, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
-        
-        for (x, y, w, h) in faces:
-            face_region = processed_img[y:y+h, x:x+w]
-            processed_img[y:y+h, x:x+w] = cv2.GaussianBlur(face_region, (blur_intensity, blur_intensity), 30)
-
-        # ----------------------------------------------------------------------
-        # 🎯 MANUAL TARGET OVERLAY & D-PADS
-        # ----------------------------------------------------------------------
-        st.sidebar.markdown("#### 🎯 Target Positioning")
-        
-        # Split sizing controls into custom Width and Height
-        box_width = st.sidebar.slider("↔️ Mask Width", min_value=20, max_value=max(20, img_w), value=min(150, img_w), step=10)
-        box_height = st.sidebar.slider("↕️ Mask Height", min_value=20, max_value=max(20, img_h), value=min(50, img_h), step=10)
-        
-        max_x = max(1, img_w - box_width)
-        max_y = max(1, img_h - box_height)
-        st.session_state.pos_x = max(0, min(st.session_state.pos_x, max_x))
-        st.session_state.pos_y = max(0, min(st.session_state.pos_y, max_y))
-
-        # Movement Callbacks
-        def fast_up(): st.session_state.pos_y = max(0, st.session_state.pos_y - 150)
-        def fast_down(): st.session_state.pos_y = min(max_y, st.session_state.pos_y + 150)
-        def fast_left(): st.session_state.pos_x = max(0, st.session_state.pos_x - 150)
-        def fast_right(): st.session_state.pos_x = min(max_x, st.session_state.pos_x + 150)
-
-        def slow_up(): st.session_state.pos_y = max(0, st.session_state.pos_y - 15)
-        def slow_down(): st.session_state.pos_y = min(max_y, st.session_state.pos_y + 15)
-        def slow_left(): st.session_state.pos_x = max(0, st.session_state.pos_x - 15)
-        def slow_right(): st.session_state.pos_x = min(max_x, st.session_state.pos_x + 15)
-
-        # Target Management Callbacks (Now saves both width and height!)
-        def lock_target():
-            st.session_state.saved_targets.append({
-                "x": st.session_state.pos_x,
-                "y": st.session_state.pos_y,
-                "w": box_width,
-                "h": box_height
-            })
-            
-        def clear_targets():
-            st.session_state.saved_targets = []
-
-        # Target Management UI
-        st.sidebar.markdown("---")
-        st.sidebar.write("💾 **Target Management:**")
-        col_lock, col_clear = st.sidebar.columns(2)
-        with col_lock:
-            st.button("➕ Lock Target", on_click=lock_target, help="Saves the current blur in place.")
-        with col_clear:
-            st.button("🧹 Clear All", on_click=clear_targets, help="Removes all locked targets.")
-        st.sidebar.markdown("---")
-
-        # Fast D-Pad
-        st.sidebar.write("⚡ **Fast D-Pad (Macro-Jumps):**")
-        f1_col1, f1_col2, f1_col3 = st.sidebar.columns(3)
-        with f1_col2: st.button("⏫ UP", on_click=fast_up, key="f_up")
-        f2_col1, f2_col2, f2_col3 = st.sidebar.columns(3)
-        with f2_col1: st.button("⏪ L", on_click=fast_left, key="f_left")
-        with f2_col2: st.markdown("<div style='text-align: center; margin-top: 10px; font-weight: bold; color: #EF4444;'>FAST</div>", unsafe_allow_html=True)
-        with f2_col3: st.button("R ⏩", on_click=fast_right, key="f_right")
-        f3_col1, f3_col2, f3_col3 = st.sidebar.columns(3)
-        with f3_col2: st.button("⏬ DN", on_click=fast_down, key="f_down")
-
-        # Precision D-Pad
-        st.sidebar.write("🕹️ **Precision D-Pad (Micro-Nudges):**")
-        p1_col1, p1_col2, p1_col3 = st.sidebar.columns(3)
-        with p1_col2: st.button("🔼 UP", on_click=slow_up, key="s_up")
-        p2_col1, p2_col2, p2_col3 = st.sidebar.columns(3)
-        with p2_col1: st.button("◀️ L", on_click=slow_left, key="s_left")
-        with p2_col2: st.markdown("<div style='text-align: center; margin-top: 10px; font-weight: bold; color: #10B981;'>SLOW</div>", unsafe_allow_html=True)
-        with p2_col3: st.button("R ▶️", on_click=slow_right, key="s_right")
-        p3_col1, p3_col2, p3_col3 = st.sidebar.columns(3)
-        with p3_col2: st.button("🔽 DN", on_click=slow_down, key="s_down")
-
-        # ----------------------------------------------------------------------
-        # 🔒 APPLY ALL BLURS & OVERLAYS
-        # ----------------------------------------------------------------------
-        preview_img = processed_img.copy()
-
-        # 1. Process all "Locked" targets from memory using their saved individual sizes
-        for target in st.session_state.saved_targets:
-            tx, ty, tw, th = target["x"], target["y"], target["w"], target["h"]
-            y1, y2 = max(0, ty), min(img_h, ty + th)
-            x1, x2 = max(0, tx), min(img_w, tx + tw)
-            
-            # Apply blur for locked targets
-            target_slice = processed_img[y1:y2, x1:x2]
-            if target_slice.size > 0:
-                processed_img[y1:y2, x1:x2] = cv2.GaussianBlur(target_slice, (blur_intensity, blur_intensity), 30)
-                
-            # Draw a Blue box on the preview to indicate a Locked Target
-            cv2.rectangle(preview_img, (x1, y1), (x2, y2), (255, 165, 0), 3)
-
-        # 2. Process the Active "Cursor" Target using the current slider sizes
-        ay1, ay2 = st.session_state.pos_y, st.session_state.pos_y + box_height
-        ax1, ax2 = st.session_state.pos_x, st.session_state.pos_x + box_width
-        
-        # Apply blur for active cursor
-        active_slice = processed_img[ay1:ay2, ax1:ax2]
-        if active_slice.size > 0:
-            processed_img[ay1:ay2, ax1:ax2] = cv2.GaussianBlur(active_slice, (blur_intensity, blur_intensity), 30)
-            
-        # Draw a Thick Red box to indicate the Active Cursor
-        cv2.rectangle(preview_img, (ax1, ay1), (ax2, ay2), (0, 0, 255), 4)
-
-        # ----------------------------------------------------------------------
-        # 🖥️ RENDER WORKSPACE TERMINAL
-        # ----------------------------------------------------------------------
-        st.markdown("### 🖥️ High-Resolution Privacy Mapping Terminal")
-        st.info(f"📋 **System Data Logs:** Automated AI masks: `{len(faces)}`. Manually Locked Targets: `{len(st.session_state.saved_targets)}`.")
-        
-        preview_rgb = cv2.cvtColor(preview_img, cv2.COLOR_BGR2RGB)
-        final_rgb = cv2.cvtColor(processed_img, cv2.COLOR_BGR2RGB)
-        
-        col_workspace, col_output = st.columns(2)
-        with col_workspace:
-            st.markdown("#### 🔍 Active Targeting Workspace")
-            st.image(Image.fromarray(preview_rgb), use_container_width=True, caption="Red = Active Cursor | Orange = Locked Targets")
-        with col_output:
-            st.markdown("#### 🔒 Final Protected Result")
-            st.image(Image.fromarray(final_rgb), use_container_width=True)
-            
-            st.markdown("<br>", unsafe_allow_html=True)
-            _, final_encoded = cv2.imencode('.png', processed_img)
-            st.download_button(
-                label="📥 Download Sanitized Asset",
-                data=final_encoded.tobytes(),
-                file_name="privacy_shield_protected.png",
-                mime="image/png"
-            )
-    else:
-        st.error("Failed to decode the image. Please try uploading a different file.")
+    with dl_cols[1]:
+        st.download_button(
+            "📄 Audit JSON",
+            data=json.dumps(audit, indent=2),
+            file_name="audit.json",
+            mime="application/json",
+        )
