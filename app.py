@@ -1,4 +1,3 @@
-import base64
 import io
 import json
 
@@ -8,22 +7,25 @@ import streamlit as st
 from PIL import Image
 
 # Compat shim: streamlit-drawable-canvas 0.9.x calls
-# `streamlit.elements.image.image_to_url`, a private API removed in
-# Streamlit >=1.30. Re-install a drop-in equivalent that returns a data URL.
+# `streamlit.elements.image.image_to_url`, a private API that MOVED to
+# `streamlit.elements.lib.image_utils` in Streamlit >=1.30 (and gained a
+# `LayoutConfig` argument). Re-expose the real function at the old location,
+# adapting the old `(image, width, ...)` signature to the new one. This makes
+# the canvas serve its background via the MediaFileManager (a real `/media/...`
+# URL) — the mechanism the component's frontend was built for — instead of a
+# base64 data URL, which the canvas loaded unreliably (blank background).
 import streamlit.elements.image as _st_image  # noqa: E402
 
 if not hasattr(_st_image, "image_to_url"):
+    from streamlit.elements.lib.image_utils import image_to_url as _real_image_to_url
+    from streamlit.elements.lib.layout_utils import LayoutConfig
+
     def _image_to_url(image, width=None, clamp=False, channels="RGB",
                       output_format="auto", image_id=None, *args, **kwargs):
-        if isinstance(image, np.ndarray):
-            image = Image.fromarray(image)
-        if not isinstance(image, Image.Image):
-            return ""
-        fmt = "PNG" if output_format in ("auto", "PNG", "png") else output_format.upper()
-        buf = io.BytesIO()
-        image.save(buf, format=fmt)
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        return f"data:image/{fmt.lower()};base64,{b64}"
+        layout_config = LayoutConfig(width=width if isinstance(width, int) else None)
+        return _real_image_to_url(
+            image, layout_config, clamp, channels, output_format, image_id or ""
+        )
 
     _st_image.image_to_url = _image_to_url
 
